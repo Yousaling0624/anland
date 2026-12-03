@@ -86,8 +86,7 @@ jobs:
             ${{ env.ANDROID_HOME }}/platforms
           key: anland-android-${{ env.NDK_VERSION }}-${{ env.BT_VERSION }}-${{ env.PLATFORM_VER }}
 
-      - name: SDK components (NDK, build-tools, platform)
-        if: steps.sdk.outputs.cache-hit != 'true'
+      - name: Ensure sdkmanager path
         run: |
           export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -maxdepth 3 -type f -name sdkmanager | sort -V | tail -n 1)"
@@ -97,8 +96,12 @@ jobs:
             ln -s "$(dirname "$(dirname "$SDKMANAGER")")" "$ANDROID_HOME/cmdline-tools/latest"
           fi
           yes | "$SDKMANAGER" --licenses >/dev/null || true
-          "$SDKMANAGER" "ndk;${NDK_VERSION}" "build-tools;${BT_VERSION}" \
-            "platforms;${PLATFORM_VER}" >/dev/null
+
+      - name: SDK components (NDK, build-tools, platform)
+        if: steps.sdk.outputs.cache-hit != 'true'
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "ndk;${NDK_VERSION}" "build-tools;${BT_VERSION}" "platforms;${PLATFORM_VER}" >/dev/null
 
       # Stable signature: restore the DroidDesk-maintained Anland keystore.
       - name: Restore stable signing keystore
