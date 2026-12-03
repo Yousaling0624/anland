@@ -1,0 +1,201 @@
+# Build the Anland artifacts DroidDesk ships in its own releases.
+#
+# This workflow lives on the `droiddesk` maintenance branch of the fork. It
+# tracks upstream `main` (Anland 6.x) and adds only packaging/signing; the
+# Anland sources stay untouched. Output is published as the rolling
+# `droiddesk-latest` prerelease, which DroidDesk's release job downloads.
+#
+# Artifacts:
+#   anland-wayland.apk  host APK (com.anlandnext)
+#   anland-awl.zip      KernelSU/SukiSU root module (waylandbridge + pulse)
+#   anlandx.tar.gz      in-container session (anland-session + Xwayland + mini-wm)
+#   anland-awllib.aar   third-party client library (binder window hosting)
+#
+# Signing: app/debug.keystore is restored from the ANLAND_KEYSTORE_BASE64
+# repository secret so consecutive builds upgrade-install over each other.
+# The password/alias are the upstream Makefile defaults ("anland").
+name: DroidDesk Anland build
+
+on:
+  push:
+    branches: [droiddesk]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: droiddesk-anland
+  cancel-in-progress: false
+
+env:
+  ANDROID_HOME: /usr/local/lib/android/sdk
+  NDK_VERSION: 29.0.13113456
+  BT_VERSION: 36.0.0
+  PLATFORM_VER: android-36
+  RELEASE_TAG: droiddesk-latest
+
+jobs:
+  build:
+    name: Build and publish Anland for DroidDesk
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Host build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            meson ninja-build pkg-config m4 patch zip unzip
+
+      # libffi: overlay the v3.4.6 release tarball (same pin as the
+      # submodule). It ships a generated configure; the git checkout does not.
+      - name: libffi release tarball (pre-generated configure)
+        run: |
+          curl -fsSL https://github.com/libffi/libffi/releases/download/v3.4.6/libffi-3.4.6.tar.gz \
+            | tar xz --strip-components=1 -C third_party/libffi
+          test -x third_party/libffi/configure
+
+      # wayland-scanner must match the pinned third_party/wayland fork.
+      - name: wayland-scanner (host, from the pinned fork)
+        run: |
+          meson setup /tmp/wl-scanner third_party/wayland \
+            -Dscanner=true -Dlibraries=false -Ddocumentation=false \
+            -Dtests=false -Ddtd_validation=false
+          ninja -C /tmp/wl-scanner
+          sudo install -m755 /tmp/wl-scanner/src/wayland-scanner /usr/local/bin/wayland-scanner
+          wayland-scanner --version
+
+      - name: Cache Android SDK components
+        id: sdk
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.ANDROID_HOME }}/ndk
+            ${{ env.ANDROID_HOME }}/build-tools
+            ${{ env.ANDROID_HOME }}/platforms
+          key: anland-android-${{ env.NDK_VERSION }}-${{ env.BT_VERSION }}-${{ env.PLATFORM_VER }}
+
+      - name: SDK components (NDK, build-tools, platform)
+        if: steps.sdk.outputs.cache-hit != 'true'
+        run: |
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -maxdepth 3 -type f -name sdkmanager | sort -V | tail -n 1)"
+          test -n "$SDKMANAGER" || { echo "::error::sdkmanager not found under $ANDROID_HOME"; exit 1; }
+          # The Makefile expects cmdline-tools/latest/bin/sdkmanager.
+          if [ ! -e "$ANDROID_HOME/cmdline-tools/latest" ]; then
+            ln -s "$(dirname "$(dirname "$SDKMANAGER")")" "$ANDROID_HOME/cmdline-tools/latest"
+          fi
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" "ndk;${NDK_VERSION}" "build-tools;${BT_VERSION}" \
+            "platforms;${PLATFORM_VER}" >/dev/null
+
+      # Stable signature: restore the DroidDesk-maintained Anland keystore.
+      - name: Restore stable signing keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANLAND_KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "::error::ANLAND_KEYSTORE_BASE64 secret is not configured"
+            exit 1
+          fi
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > app/debug.keystore
+          keytool -list -keystore app/debug.keystore -storepass anland >/dev/null
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: libffi (one-time cross-compile bootstrap)
+        run: make libffi
+
+      - name: Build native + APK + module + anlandx
+        run: make
+
+      - name: Verify artifacts
+        run: |
+          APK=build/anland-wayland.apk
+          test -s "$APK"
+          test -s build/module/anland-awl.zip
+          test -s build/anlandx.tar.gz
+          test -s build/anland-awllib.aar
+          "$ANDROID_HOME/build-tools/${BT_VERSION}/apksigner" verify --print-certs "$APK" | head -3
+          unzip -l build/module/anland-awl.zip | grep -q 'waylandbridge'
+          unzip -l "$APK" | grep -q 'AndroidManifest.xml'
+          tar tzf build/anlandx.tar.gz | grep -q 'anlandx/setupanlandx.sh'
+
+      - name: Collect artifacts and checksums
+        run: |
+          mkdir -p dist
+          cp build/anland-wayland.apk dist/
+          cp build/module/anland-awl.zip dist/
+          cp build/anlandx.tar.gz dist/
+          cp build/anland-awllib.aar dist/
+          cat > dist/ANLAND_VERSION.txt <<EOF
+          component=Anland for DroidDesk
+          source=https://github.com/${GITHUB_REPOSITORY}/tree/${GITHUB_SHA}
+          upstream=https://github.com/SuperTurtleDev/anland
+          commit=${GITHUB_SHA}
+          branch=${GITHUB_REF_NAME}
+          run=${GITHUB_RUN_NUMBER}
+          built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          license=GPL-3.0
+          EOF
+          (cd dist && sha256sum ./* > SHA256SUMS.txt)
+          cat dist/ANLAND_VERSION.txt
+          cat dist/SHA256SUMS.txt
+
+      - name: Publish rolling release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > release-notes.md <<'EOF'
+          Anland 6.x build maintained for DroidDesk.
+
+          ## Artifacts
+
+          - `anland-awl.zip` — KernelSU/SukiSU root module (waylandbridge daemon + PulseAudio bridge).
+          - `anland-wayland.apk` — host APK (`com.anlandnext`); one Activity per Linux window.
+          - `anlandx.tar.gz` — in-container session (anland-session, Xwayland, mini-wm).
+          - `anland-awllib.aar` — client library for window list/events/hosting.
+          - `ANLAND_VERSION.txt`, `SHA256SUMS.txt` — build provenance and checksums.
+
+          Flash the zip, install the APK, then run `tar xzf anlandx.tar.gz && bash anlandx/setupanlandx.sh`
+          inside the Droidspaces container. See DroidDesk's docs for the full flow.
+
+          The APK is signed with a DroidDesk-maintained stable key, so builds
+          upgrade-install over each other. Installing over an upstream-signed
+          Anland APK requires uninstalling it first (signature mismatch).
+
+          Source: this branch (`droiddesk`) of this fork. Anland is GPL-3.0;
+          upstream: https://github.com/SuperTurtleDev/anland
+          EOF
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "Anland for DroidDesk (rolling)" \
+              --prerelease --notes-file release-notes.md
+          else
+            gh release create "$RELEASE_TAG" dist/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "Anland for DroidDesk (rolling)" \
+              --prerelease --notes-file release-notes.md
+          fi
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: anland-droiddesk
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
